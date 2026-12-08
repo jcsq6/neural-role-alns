@@ -1,0 +1,70 @@
+[project]
+name = "nralns"
+version = "0.1.0"
+description = "Neural role-specialized ALNS for the CVRP: learned intensifier and diversifier destroy operators on a shared graph-transformer backbone"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "John Squires" }, { name = "Marcella Kaplan" }]
+# 3.12 is the oldest Python that reproduces the results bit for bit: older versions
+# sum floats without compensation, which changes the last digits of the reported numbers.
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "pydantic>=2.13.4",
+    "torch>=2.11,<2.13",
+    "torch-geometric>=2.7.0",
+]
+
+[project.urls]
+Repository = "https://github.com/jcsq6/neural-role-alns"
+
+[project.scripts]
+nralns = "nralns.cli:main"
+
+[build-system]
+# hatchling 1.27 is the first to read the PEP 639 license fields above.
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["nralns"]
+
+# docs/ holds the NLNS patch files, which are under the GNU GPL v3.0 (docs/nlns/README.md),
+# not under this package's MIT licence: they are not part of the source distribution.
+[tool.hatch.build.targets.sdist]
+exclude = ["/docs"]
+
+[project.optional-dependencies]
+hgs = ["pyvrp==0.12.2"]
+plot = ["matplotlib>=3.10.9"]
+
+# The CUDA 12.9 torch wheels: the builds the paper's training and evaluation used.
+[[tool.uv.index]]
+name = "pytorch-cu129"
+url = "https://download.pytorch.org/whl/cu129"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cu129", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+
+[dependency-groups]
+dev = ["pytest>=8.3", "ty>=0.0.1a21"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The source tree is importable without installing it (``python -m pytest``).
+pythonpath = ["."]
+# Deprecations inside PyG's and torch's own code on Python 3.14, not in this package.
+filterwarnings = [
+    "ignore::DeprecationWarning:torch_geometric.*",
+    "ignore::DeprecationWarning:torch.jit.*",
+]
+
+[tool.ty.environment]
+root = ["."]
+
+[tool.ty.src]
+include = ["nralns", "tests"]

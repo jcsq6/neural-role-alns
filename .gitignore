@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+/build/
+/dist/
+# Runs of `nralns pretrain` / `nralns train-head` named by a bare name (or not named) go
+# under ./runs.
+/runs/

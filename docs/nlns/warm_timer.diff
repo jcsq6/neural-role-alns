@@ -1,0 +1,258 @@
+diff --git a/config.py b/config.py
+--- a/config.py
++++ b/config.py
+@@ -40,8 +40,25 @@
+     parser.add_argument('--lns_adaptive_search', default=False, action='store_true')
+     parser.add_argument('--nb_runs', default=1, type=int)
+ 
++    # Warm timer (opt-in, all default OFF). With every flag absent the execution path is the
++    # unpatched one.
++    parser.add_argument('--lns_warm_timer', default=False, action='store_true')  # eval_single only
++    parser.add_argument('--lns_worker_burnin', default=False, action='store_true')  # requires --lns_warm_timer
++    parser.add_argument('--lns_warmup_searches', default=0, type=int)  # eval_single only; untimed, discarded
++    parser.add_argument('--lns_warmup_instance', default=None, type=str)  # required iff --lns_warmup_searches > 0
++    parser.add_argument('--lns_timing_log', default=None, type=str)  # JSONL path; observation only
++
+     config = parser.parse_args()
+ 
++    if config.lns_worker_burnin and not config.lns_warm_timer:
++        parser.error("--lns_worker_burnin requires --lns_warm_timer")
++    if config.lns_warmup_searches < 0:
++        parser.error("--lns_warmup_searches must be >= 0")
++    if (config.lns_warmup_searches > 0) != (config.lns_warmup_instance is not None):
++        parser.error("--lns_warmup_searches N (N > 0) and --lns_warmup_instance PATH must be given together")
++    if (config.lns_warm_timer or config.lns_warmup_searches > 0) and config.mode != 'eval_single':
++        parser.error("--lns_warm_timer / --lns_worker_burnin / --lns_warmup_searches apply to --mode eval_single only")
++
+     config_d = vars(config)
+     config_d['device'] = torch.device(config.device)
+     config_d['lns_timelimit_validation'] = config.lns_timelimit * (config.valid_size / config.test_size)
+diff --git a/search_batch.py b/search_batch.py
+--- a/search_batch.py
++++ b/search_batch.py
+@@ -75,6 +75,9 @@
+ 
+ def _lns_batch_search_job(args):
+     (i, test_size, config, model_path) = args
++    port2_log = getattr(config, 'lns_timing_log', None)
++    if port2_log:  # warm timer: observation only
++        port2_t0 = time.time()
+     if config.instance_path is None:
+         instances = create_dataset(size=test_size, config=config, seed=config.validation_seed + 1 + i)
+     else:
+@@ -85,9 +88,17 @@
+     for instance in instances:
+         instance.create_initial_solution()
+ 
++    if port2_log:  # warm timer: observation only
++        port2_t_search = time.time()
+     costs, nb_iterations = lns_batch_search(instances, config.lns_max_iterations, config.lns_timelimit, lns_operations,
+                                             config)
+ 
++    if port2_log:  # warm timer: per-process record; the batch timer itself is unchanged
++        port2_t_end = time.time()
++        return i, costs, nb_iterations, {
++            "kind": "batch_process", "process": i, "nb_instances": len(instances), "nb_iterations": nb_iterations,
++            "lns_timelimit": config.lns_timelimit, "setup_s": port2_t_search - port2_t0,
++            "search_s": port2_t_end - port2_t_search, "total_s": port2_t_end - port2_t0}
+     return i, costs, nb_iterations
+ 
+ 
+diff --git a/search.py b/search.py
+--- a/search.py
++++ b/search.py
+@@ -18,6 +18,16 @@
+         self.p_destruction = p_destruction
+ 
+ 
++def port2_timing_log(config, record):
++    """Warm timer: append one JSON record to --lns_timing_log. Observation only; a no-op when the flag is unset."""
++    path = getattr(config, 'lns_timing_log', None)
++    if not path:
++        return
++    import json
++    with open(path, 'a') as f:
++        f.write(json.dumps(record, sort_keys=True) + "\n")
++
++
+ def destroy_instances(instances, destroy_procedure=None, destruction_p=None):
+     for instance in instances:
+         if destroy_procedure == "R":
+@@ -69,6 +79,11 @@
+ 
+     path = os.path.join(config.output_path, "search", 'results.txt')
+     np.savetxt(path, np.column_stack((instance_id, costs)), delimiter=',', fmt=['%i', '%f'])
++    if getattr(config, 'lns_timing_log', None):  # warm timer: per-process timing records, observation only
++        for r in results:
++            port2_timing_log(config, r[3])
++        port2_timing_log(config, {"kind": "batch_total", "total_runtime_s": runtime, "nb_processes": len(results),
++                                  "nb_instances": len(costs), "lns_timelimit": config.lns_timelimit})
+     logging.info(
+         f"Test set costs: {np.mean(costs):.3f} Total Runtime (s): {runtime:.1f} Iterations: {np.mean(iterations):.1f}")
+ 
+@@ -92,6 +107,14 @@
+     else:
+         raise Exception("Unknown instance file format.")
+ 
++    if getattr(config, 'lns_warmup_searches', 0) > 0:  # warm timer: untimed warm-up searches, results discarded
++        for w in range(config.lns_warmup_searches):
++            logging.info(f"Warm-timer warm-up search {w + 1}/{config.lns_warmup_searches} (untimed, discarded): "
++                         f"{config.lns_warmup_instance}")
++            search_single.lns_single_search_mp(config.lns_warmup_instance, config.lns_timelimit, config, model_path,
++                                               0, port2_warmup=True)
++        logging.info("Warm-timer warm-up done; timed searches start")
++
+     for i, instance_path in enumerate(instance_files_path):
+         if instance_path.endswith(".pkl") or instance_path.endswith(".vrp") or instance_path.endswith(".sd"):
+             for _ in range(config.nb_runs):
+diff --git a/search_single.py b/search_single.py
+--- a/search_single.py
++++ b/search_single.py
+@@ -8,14 +8,54 @@
+ import math
+ import search
+ 
++PORT2_READY_TIMEOUT_S = 600  # warm timer: --lns_warm_timer ready-wait bound per token (spawn + load + burn-in)
++
++
++def _port2_burnin_batch(instance, operator_pairs, config):
++    """Warm-timer burn-in body: one destroy+repair batch (lns_batch_size copies, operator pair 0) on an independent
++    copy of the worker's instance. Consumes np.random draws; call it only through _port2_rng_neutral_burnin."""
++    from vrp.vrp_problem import VRPInstance
++    burn = VRPInstance(instance.nb_customers, deepcopy(instance.locations), deepcopy(instance.original_locations),
++                       deepcopy(instance.demand), instance.capacity)  # own arrays + own (fresh) costs_memory
++    burn.create_initial_solution()
++    burn_copies = [deepcopy(burn) for _ in range(config.lns_batch_size)]
++    operator_pair = operator_pairs[0]
++    search.destroy_instances(burn_copies, operator_pair.destroy_procedure, operator_pair.p_destruction)
++    with torch.no_grad():
++        repair.repair(burn_copies, operator_pair.model, config)
++    if config.device.type == 'cuda':
++        torch.cuda.synchronize(config.device)
++
++
++def _port2_rng_neutral_burnin(instance, operator_pairs, config):
++    """Warm timer, --lns_worker_burnin: the burn-in between np.random get_state/set_state and torch (CPU + this
++    worker's CUDA device) RNG get/set, so the worker's search RNG stream is exactly the one it would have without it."""
++    np_state = np.random.get_state()
++    torch_state = torch.get_rng_state()
++    cuda_state = torch.cuda.get_rng_state(config.device) if config.device.type == 'cuda' else None
++    try:
++        _port2_burnin_batch(instance, operator_pairs, config)
++    finally:
++        np.random.set_state(np_state)
++        torch.set_rng_state(torch_state)
++        if cuda_state is not None:
++            torch.cuda.set_rng_state(cuda_state, config.device)
++
+ 
+ def lns_single_seach_job(args):
++    port2_ready_sent = False
+     try:
+         id, config, instance_path, model_path, queue_jobs, queue_results, pkl_instance_id = args
+ 
+         operator_pairs = search.load_operator_pairs(model_path, config)
+         instance = read_instance(instance_path, pkl_instance_id)
+ 
++        if getattr(config, 'lns_warm_timer', False):  # warm timer: signal the parent that load is done
++            if getattr(config, 'lns_worker_burnin', False):
++                _port2_rng_neutral_burnin(instance, operator_pairs, config)
++            queue_results.put(('ready', id))
++            port2_ready_sent = True
++
+         T_min = config.lns_t_min
+ 
+         # Repeat until the process is terminated
+@@ -83,22 +123,54 @@
+ 
+     except Exception as e:
+         print("Exception in lns_single_search job: {0}".format(e))
++        if getattr(args[1], 'lns_warm_timer', False) and not port2_ready_sent:  # warm timer: unblock the ready wait
++            args[5].put(('failed', args[0], repr(e)))
+ 
+ 
+-def lns_single_search_mp(instance_path, timelimit, config, model_path, pkl_instance_id=None):
++def lns_single_search_mp(instance_path, timelimit, config, model_path, pkl_instance_id=None, port2_warmup=False):
++    port2_warm = getattr(config, 'lns_warm_timer', False)
++    port2_log = getattr(config, 'lns_timing_log', None)
+     instance = read_instance(instance_path, pkl_instance_id)
++    if port2_warm:  # warm timer: spawn the pool and wait for every worker's ready token BEFORE the timer starts
++        import queue
++        port2_t_spawn = time.time()
++        m = Manager()
++        queue_jobs = m.Queue()
++        queue_results = m.Queue()
++        pool = Pool(processes=config.lns_nb_cpus)
++        pool.map_async(lns_single_seach_job,
++                       [(i, config, instance_path, model_path, queue_jobs, queue_results, pkl_instance_id) for i in
++                        range(config.lns_nb_cpus)])
++        port2_ready = set()
++        while len(port2_ready) < config.lns_nb_cpus:
++            try:
++                token = queue_results.get(timeout=PORT2_READY_TIMEOUT_S)
++            except queue.Empty:  # a worker died hard (no failure token) before ready
++                pool.terminate()
++                raise Exception(f"Warm timer: only {len(port2_ready)}/{config.lns_nb_cpus} search workers ready after "
++                                f"{PORT2_READY_TIMEOUT_S} s")
++            if token[0] != 'ready':
++                pool.terminate()
++                raise Exception(f"Warm timer: search worker failed before ready: {token}")
++            port2_ready.add(token[1])
++        port2_t_all_ready = time.time()
+     start_time = time.time()
+     instance.create_initial_solution()
+     incumbent_costs = instance.get_costs(config.round_distances)
+     instance.verify_solution(config)
+-
+-    m = Manager()
+-    queue_jobs = m.Queue()
+-    queue_results = m.Queue()
+-    pool = Pool(processes=config.lns_nb_cpus)
+-    pool.map_async(lns_single_seach_job,
+-                   [(i, config, instance_path, model_path, queue_jobs, queue_results, pkl_instance_id) for i in
+-                    range(config.lns_nb_cpus)])
++    if port2_log:  # warm timer: observation only
++        port2_initial_cost = incumbent_costs
++        port2_nb_results = 0
++        port2_first_result = None
++
++    if not port2_warm:
++        m = Manager()
++        queue_jobs = m.Queue()
++        queue_results = m.Queue()
++        pool = Pool(processes=config.lns_nb_cpus)
++        pool.map_async(lns_single_seach_job,
++                       [(i, config, instance_path, model_path, queue_jobs, queue_results, pkl_instance_id) for i in
++                        range(config.lns_nb_cpus)])
+     # Distribute starting solution to search processes
+     for i in range(config.lns_nb_cpus):
+         queue_jobs.put([instance.solution, incumbent_costs])
+@@ -106,6 +178,10 @@
+     while time.time() - start_time < timelimit:
+         # Receive the incumbent solution from a finished search process (reheating iteration finished)
+         result = queue_results.get()
++        if port2_log:  # warm timer: observation only
++            port2_nb_results += 1
++            if port2_first_result is None:
++                port2_first_result = time.time() - start_time
+         if result != 0:
+             if result[1] < incumbent_costs:
+                 incumbent_costs = result[1]
+@@ -117,4 +193,17 @@
+     pool.terminate()
+     duration = time.time() - start_time
+     instance.verify_solution(config)
++    if port2_log:  # warm timer: per-instance record, observation only
++        search.port2_timing_log(config, {
++            "kind": "single", "warmup": port2_warmup, "instance_path": instance_path,
++            "pkl_instance_id": pkl_instance_id, "lns_timelimit": timelimit, "lns_nb_cpus": config.lns_nb_cpus,
++            "lns_reheating_nb": config.lns_reheating_nb, "warm_timer": port2_warm,
++            "worker_burnin": getattr(config, 'lns_worker_burnin', False),
++            "ready_tokens": len(port2_ready) if port2_warm else None,
++            "spawn_to_ready_s": (port2_t_all_ready - port2_t_spawn) if port2_warm else None,
++            "t_spawn": port2_t_spawn if port2_warm else None,
++            "t_all_ready": port2_t_all_ready if port2_warm else None,
++            "timer_start": start_time, "first_result_latency_s": port2_first_result,
++            "results_received": port2_nb_results, "duration_s": duration, "overshoot_s": duration - timelimit,
++            "initial_cost": port2_initial_cost, "final_cost": instance.get_costs(config.round_distances)})
+     return instance.get_costs(config.round_distances), duration

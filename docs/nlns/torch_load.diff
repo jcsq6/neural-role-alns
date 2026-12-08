@@ -1,0 +1,13 @@
+diff --git a/search.py b/search.py
+index f97094b..ca3fe4a 100644
+--- a/search.py
++++ b/search.py
+@@ -39,7 +39,7 @@ def load_operator_pairs(path, config):
+ 
+     lns_operator_pairs = []
+     for model_path in model_paths:
+-        model_data = torch.load(model_path, config.device)
++        model_data = torch.load(model_path, config.device, weights_only=False)
+ 
+         actor = VrpActorModel(config.device, hidden_size=config.pointer_hidden_size).to(
+             config.device)
